@@ -1,0 +1,116 @@
+name: Import original emulator history and releases
+on:
+  push:
+    branches: [migration/run]
+    paths: ['.github/workflows/import-emulator.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: emulator-import
+  cancel-in-progress: false
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SOURCE: SadykovIV/HSD-HeadUnit-Emulator
+      DEST: ${{ github.repository }}
+      EXPECTED: 2c125d801e582b48083d9deabc642ec59d23f454
+      TREE: 26c8a91cd0fc658a386167bc0eba2455b5976ac3
+    steps:
+      - name: Import exact Git objects and verify refs
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git init --bare "$RUNNER_TEMP/source.git"
+          cd "$RUNNER_TEMP/source.git"
+          git remote add source "https://github.com/$SOURCE.git"
+          git remote add origin "https://github.com/$DEST.git"
+          git fetch --no-tags source 'refs/heads/*:refs/remotes/source/*' 'refs/tags/*:refs/tags/*'
+          test "$(git rev-parse refs/remotes/source/main)" = "$EXPECTED"
+          test "$(git rev-parse "$EXPECTED^{tree}")" = "$TREE"
+          test "$(git for-each-ref --format='%(refname)' refs/tags | wc -l)" -eq 6
+          git ls-remote --refs --tags source | sort > "$RUNNER_TEMP/source-tags"
+          git ls-remote --refs --tags origin | sort > "$RUNNER_TEMP/dest-tags"
+          test -z "$(comm -13 "$RUNNER_TEMP/source-tags" "$RUNNER_TEMP/dest-tags")"
+          git push --atomic origin 'refs/remotes/source/main:refs/heads/emulator-main' 'refs/tags/*:refs/tags/*'
+          git ls-remote --refs --tags origin | sort > "$RUNNER_TEMP/dest-tags"
+          diff -u "$RUNNER_TEMP/source-tags" "$RUNNER_TEMP/dest-tags"
+          test "$(git ls-remote origin refs/heads/emulator-main | cut -f1)" = "$EXPECTED"
+          echo "Exact original main commit and six tags verified. Rename starter main and emulator-main in GitHub settings after import." >> "$GITHUB_STEP_SUMMARY"
+      - name: Archive original release assets and verify SHA-256
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, subprocess, tempfile, urllib.parse
+          source, dest = os.environ['SOURCE'], os.environ['DEST']
+          def gh(*args, data=None):
+              return subprocess.check_output(['gh', *args], input=json.dumps(data) if data is not None else None, text=True)
+          def api(path, method='GET', data=None):
+              args=['api','--method',method,path]
+              if data is not None: args+=['--input','-']
+              return json.loads(gh(*args,data=data))
+          def releases(repo):
+              return api(f'repos/{repo}/releases?per_page=100')
+          def get(rid):
+              return api(f'repos/{dest}/releases/{rid}')
+          def sha(path):
+              with path.open('rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+          original=releases(source)
+          assert len(original)==6
+          existing={r['tag_name']:r for r in releases(dest)}
+          assert not (set(existing)-{r['tag_name'] for r in original})
+          count=0
+          for r in reversed(original):
+              tag=r['tag_name']
+              assert not r['draft']
+              assets={a['name']:a for a in r['assets']}
+              current=existing.get(tag)
+              with tempfile.TemporaryDirectory() as d:
+                  p=pathlib.Path(d)
+                  for name,a in assets.items():
+                      assert pathlib.Path(name).name==name
+                      gh('release','download',tag,'--repo',source,'--pattern',name,'--dir',d)
+                      assert (p/name).stat().st_size==a['size']
+                      assert a.get('digest')=='sha256:'+sha(p/name), f'Upstream digest mismatch: {name}'
+                  if not current:
+                      notes=(r.get('body') or '')+'\n\n---\nArchived original release from https://github.com/'+source+'/releases/tag/'+tag+'. Original authorship, notices and signatures retained. These are original upstream binaries, not a new DriveBridge build.'
+                      current=api(f'repos/{dest}/releases','POST',{'tag_name':tag,'name':r['name'],'body':notes,'draft':True,'prerelease':r['prerelease'],'make_latest':'false'})
+                  rid=current['id']
+                  print(f'{tag}: release ID {rid}',flush=True)
+                  current=get(rid)
+                  assert current['tag_name']==tag and current['name']==r['name'] and current['prerelease']==r['prerelease']
+                  old={a['name']:a for a in current['assets']}
+                  assert not (set(old)-set(assets))
+                  for name in assets:
+                      if name not in old:
+                          upload=current['upload_url'].split('{',1)[0]+'?'+urllib.parse.urlencode({'name':name})
+                          subprocess.run(['curl','--fail-with-body','--silent','--show-error','-X','POST','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'-H','Content-Type: application/octet-stream','--data-binary','@'+str(p/name),upload],check=True,stdout=subprocess.DEVNULL)
+                  current=get(rid)
+                  copied={a['name']:a for a in current['assets']}
+                  assert set(copied)==set(assets)
+                  for name,a in copied.items():
+                      assert a['size']==(p/name).stat().st_size
+                      if a.get('digest'):
+                          assert a['digest']=='sha256:'+sha(p/name)
+                      else:
+                          with tempfile.TemporaryDirectory() as verify:
+                              target=pathlib.Path(verify)/name
+                              subprocess.run(['curl','--fail','--silent','--show-error','--location','-H','Authorization: Bearer '+os.environ['GH_TOKEN'],'-H','Accept: application/octet-stream','-o',str(target),a['url']],check=True)
+                              assert sha(target)==sha(p/name)
+                  if current['draft']:
+                      current=api(f'repos/{dest}/releases/{rid}','PATCH',{'draft':False,'make_latest':'false'})
+                  assert not current['draft']
+                  count+=len(assets)
+                  print(f'Verified {tag}: {len(assets)} assets',flush=True)
+          final=releases(dest)
+          assert len(final)==6 and all(not r['draft'] for r in final)
+          assert count==32
+          latest=next(r for r in final if r['tag_name']=='v0.6.0')
+          api(f"repos/{dest}/releases/{latest['id']}",'PATCH',{'make_latest':'true'})
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as f:
+              f.write('Six releases and 32 original assets verified. No source changes.\n')
+          PY
