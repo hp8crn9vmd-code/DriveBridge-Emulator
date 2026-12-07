@@ -22,8 +22,14 @@ jobs:
     steps:
       - name: Import exact Git objects and verify refs
         shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.EMULATOR_MIGRATION_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then
+            echo '::error::Repository owner must configure EMULATOR_MIGRATION_TOKEN with Contents and Workflows write permissions before retrying.'
+            exit 1
+          fi
           gh auth setup-git
           git init --bare "$RUNNER_TEMP/source.git"
           cd "$RUNNER_TEMP/source.git"
