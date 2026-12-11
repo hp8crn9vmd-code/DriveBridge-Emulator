@@ -1,0 +1,23 @@
+name: Attach the verified Android APK
+on:
+  push:
+    branches: ['apk/android-v0.1.0']
+    paths: ['.github/workflows/publish-apk.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Verify APK checksum
+        run: sha256sum -c DriveBridge-Emulator-0.1.0.sha256
+      - name: Attach files to the existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release upload v0.1.0-android DriveBridge-Emulator-0.1.0.apk DriveBridge-Emulator-0.1.0.sha256 --repo "$GITHUB_REPOSITORY"
