@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">DriveBridge Emulator</string>
+    <string name="connect_wifi">واي فاي</string><string name="connect_usb">USB</string>
+    <string name="settings">الإعدادات</string><string name="diagnostics">التشخيص</string>
+    <string name="disconnect">قطع الاتصال</string><string name="home">الرئيسية</string>
+    <string name="back">رجوع</string><string name="reset">تحديث الصورة</string>
+    <string name="waiting">وصّل هاتف CarLife عبر واي فاي أو USB.</string>
+    <string name="connecting">جارٍ فتح الاتصال…</string>
+    <string name="negotiating">جارٍ التفاوض مع الهاتف على إعدادات الصورة…</string>
+    <string name="streaming">%1$s متصل · %2$d × %3$d · %4$d إطار/ث</string>
+    <string name="disconnected">تم قطع الاتصال</string>
+    <string name="video_packets">حزم الصورة: %1$d · حزم الصوت: %2$d</string>
+    <string name="ip_address">عنوان IP للهاتف</string>
+    <string name="wifi_help">فعّل انتظار اتصال CarLife على الهاتف، ثم وصّل الجهازين بالشبكة نفسها.</string>
+    <string name="connect">اتصال</string><string name="discover">البحث عن الهاتف</string>
+    <string name="searching">جارٍ البحث عن هواتف CarLife…</string>
+    <string name="no_phones">لم يظهر هاتف. أدخل عنوان IP يدويًا.</string>
+    <string name="usb_title">اختر الهاتف الذي سيعرض شاشته</string>
+    <string name="no_usb">لم يظهر جهاز USB. استخدم كابل بيانات واجعل جهاز المحاكاة مضيف USB أو فعّل OTG فيه.</string>
+    <string name="usb_wait">بانتظار انتقال الهاتف إلى وضع ملحق USB…</string>
+    <string name="usb_timeout">لم يظهر ملحق USB. افتح قائمة USB واختر الهاتف مجددًا.</string>
+    <string name="usb_denied">لم يُمنح التطبيق إذن USB.</string>
+    <string name="usb_device">جهاز أندرويد عبر USB</string>
+    <string name="cancel">إلغاء</string><string name="done">تم</string>
+    <string name="format">دقة الصورة</string><string name="fps">معدل الإطارات</string>
+    <string name="profile">ملف تعريف CarLife</string><string name="touch_profile">وضع اللمس</string>
+    <string name="mute">كتم الصوت الوارد</string>
+    <string name="mode_reconnect">تُطبق إعدادات الصورة واللمس عند الاتصال التالي.</string>
+    <string name="copy">نسخ التقرير</string><string name="copied">تم نسخ التقرير</string>
+    <string name="distance">%1$d م</string><string name="demo">عرض تجريبي</string>
+    <string name="demo_running">عرض تجريبي محلي</string>
+    <string name="demo_playing">تشغيل مقطع H.264 المضمّن</string>
+    <string name="local_address">عنوان الشبكة المحلية</string>
+    <string name="no_interface">وصّل هذا الجهاز بالشبكة المحلية نفسها التي يستخدمها الهاتف.</string>
+    <string name="wait_alternate">افتح CarbitLink في الهاتف واتصل بالعنوان %1$s.</string>
+</resources>

@@ -1,0 +1,36 @@
+<resources>
+    <string name="app_name">DriveBridge Emulator</string>
+    <string name="connect_wifi">Wi-Fi</string><string name="connect_usb">USB</string>
+    <string name="settings">Settings</string><string name="diagnostics">Diagnostics</string>
+    <string name="disconnect">Disconnect</string><string name="home">Home</string>
+    <string name="back">Back</string><string name="reset">Refresh video</string>
+    <string name="waiting">Connect a CarLife phone using Wi-Fi or USB.</string>
+    <string name="connecting">Opening connection…</string>
+    <string name="negotiating">Negotiating video with the phone…</string>
+    <string name="streaming">%1$s connected · %2$d × %3$d · %4$d fps</string>
+    <string name="disconnected">Disconnected</string>
+    <string name="video_packets">Video packets: %1$d · Audio packets: %2$d</string>
+    <string name="ip_address">Phone IP address</string>
+    <string name="wifi_help">Enable CarLife Wi-Fi waiting on the phone and connect both devices to the same network.</string>
+    <string name="connect">Connect</string><string name="discover">Find phone</string>
+    <string name="searching">Looking for CarLife phones…</string>
+    <string name="no_phones">No phone found. Enter the phone’s IP address.</string>
+    <string name="usb_title">Select the projection phone</string>
+    <string name="no_usb">No USB device detected. Use a data cable with this Android device in USB host or OTG mode.</string>
+    <string name="usb_wait">Waiting for the phone to enter USB accessory mode…</string>
+    <string name="usb_timeout">USB accessory did not appear. Reopen USB to select the phone again.</string>
+    <string name="usb_denied">USB access was denied.</string>
+    <string name="usb_device">Android USB device</string>
+    <string name="cancel">Cancel</string><string name="done">Done</string>
+    <string name="format">Video resolution</string><string name="fps">Frame rate</string>
+    <string name="profile">CarLife profile</string><string name="touch_profile">Touch profile</string>
+    <string name="mute">Mute received audio</string>
+    <string name="mode_reconnect">Video and touch options apply on the next connection.</string>
+    <string name="copy">Copy report</string><string name="copied">Report copied</string>
+    <string name="distance">%1$d m</string><string name="demo">Demo</string>
+    <string name="demo_running">Local demo</string>
+    <string name="demo_playing">Playing the built-in H.264 sample</string>
+    <string name="local_address">Local network address</string>
+    <string name="no_interface">Connect this device to the same local network as the phone.</string>
+    <string name="wait_alternate">Open CarbitLink on the phone and connect to %1$s.</string>
+</resources>
