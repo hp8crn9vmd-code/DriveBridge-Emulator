@@ -5,7 +5,6 @@ import re
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from xml.etree import ElementTree
@@ -43,13 +42,9 @@ def button(label, wait=40, click=True):
 
 
 def access_units():
-    with tempfile.TemporaryDirectory() as path:
-        output = Path(path) / "sample.h264"
-        subprocess.run(["ffmpeg", "-loglevel", "error", "-i", str(ROOT / "app/src/main/assets/demo.mp4"),
-                        "-frames:v", "24", "-c:v", "libx264", "-tune", "zerolatency", "-x264-params",
-                        "aud=1:repeat-headers=1:keyint=24:min-keyint=24:scenecut=0", "-f", "h264", str(output)],
-                       check=True, timeout=20)
-        data = output.read_bytes()
+    # Generated from a solid 640×360 color with libx264 and one AUD per frame.
+    # Keeping the small fixture avoids an FFmpeg runtime dependency on the runner.
+    data = (ROOT / "tests/fixtures/smoke-640x360.h264").read_bytes()
     offsets = [m.start() for m in re.finditer(rb"\x00\x00(?:\x00)?\x01\x09", data)] + [len(data)]
     assert len(offsets) == 25, "Expected one access-unit delimiter per encoded frame"
     return [data[a:b] for a, b in zip(offsets, offsets[1:])]
