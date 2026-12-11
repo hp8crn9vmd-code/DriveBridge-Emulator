@@ -52,7 +52,7 @@ def answer(data, service, address, port, legacy):
     ident, flags, count, *_ = struct.unpack_from("!6H", data)
     if flags & 0xf800 or not 1 <= count <= 8:
         return None
-    prefix = b"com.huawei.nearby.usb.nsd" if service == NEARBY else b"HSD HeadUnit Emulator"
+    prefix = b"com.huawei.nearby.usb.nsd" if service == NEARBY else b"DriveBridge Emulator"
     instance, host = (prefix, *service), (b"hsd-headunit-" + socket.inet_aton(address).hex().encode(), b"local")
     records = [(service, 12, dns_name(instance)), (instance, 33, struct.pack("!HHH", 0, 0, port) + dns_name(host)),
                (instance, 16, dns_name([b"ncm.ip=" + address.encode()])[:-1] if service == NEARBY else b"\0"),

@@ -1,5 +1,6 @@
 package com.drivebridge.emulator;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PendingIntent;
@@ -10,6 +11,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -50,6 +52,9 @@ import com.chaquo.python.Python;
 import com.chaquo.python.android.AndroidPlatform;
 
 import java.io.IOException;
+import java.io.File;
+import java.io.ByteArrayOutputStream;
+import android.util.AtomicFile;
 import java.net.Inet4Address;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
@@ -73,8 +78,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private static final int SECONDARY = 0xffa8bbcb;
     private static final int ACCENT = 0xff68e2d4;
     private static final String USB_PERMISSION = "com.drivebridge.emulator.USB_PERMISSION";
-    private static final String[] RESOLUTIONS = {"1280 × 720", "1920 × 1080", "1920 × 720", "1080 × 1080", "800 × 480"};
-    private static final int[][] SIZES = {{1280,720}, {1920,1080}, {1920,720}, {1080,1080}, {800,480}};
+    private static final int REQUEST_MIC = 34;
+    private static final int REQUEST_REGISTRATION = 35;
+    private static final int REQUEST_ICCOA = 36;
+    private static final String[] AUTH_VERSIONS = {"", "", "2.1", "3.0", "3.1", "4.0", "4.1"};
     private static final int[] RATES = {30, 24, 25, 60};
     private static final String[] TOUCH_PROFILES = {"LEGACY_DUAL", "LEGACY_SINGLE", "ACTION3_MULTI"};
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -86,6 +93,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private volatile boolean alive = true;
     private volatile int generation;
     private volatile PyObject receiver;
+    private volatile UsbPort activeUsb;
+    private volatile SessionSink activeSink;
+    private volatile boolean microphoneAllowed;
+    private int microphoneRequestGeneration;
+    private Button voiceButton, keyboardButton;
     private SharedPreferences preferences;
     private UsbManager usbManager;
     private UsbDevice permissionDevice;
@@ -96,8 +108,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private volatile Playback playback;
     private MediaPlayer demo;
     private FrameLayout screen;
+    private LinearLayout content;
+    private boolean fullscreen;
     private TextView status;
     private TextView detail;
+    private TextView pairing;
+    private IccoaReceiver iccoa;
     private TextView route;
     private TextView track;
     private ImageView routeIcon;
@@ -136,6 +152,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         preferences = getSharedPreferences("emulator", MODE_PRIVATE);
+        if (!preferences.contains("local_cuid")) {
+            preferences.edit().putString("local_cuid", java.util.UUID.randomUUID().toString()).apply();
+        }
         usbManager = getSystemService(UsbManager.class);
         ContextCompat.registerReceiver(this, usbPermission, new IntentFilter(USB_PERMISSION),
                 ContextCompat.RECEIVER_NOT_EXPORTED);
@@ -144,6 +163,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private void buildUi() {
         LinearLayout root = column();
+        content = root;
         root.setBackgroundColor(BACKGROUND);
         int padding = dp(14);
         root.setPadding(padding, padding, padding, padding);
@@ -184,6 +204,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         root.addView(status);
         detail = text("", 12, SECONDARY);
         root.addView(detail);
+        pairing = text("", 26, Color.WHITE);
+        root.addView(pairing);
 
         LinearLayout cluster = row();
         cluster.setGravity(Gravity.CENTER_VERTICAL);
@@ -202,10 +224,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         actions.addView(homeButton);
         actions.addView(backButton);
         actions.addView(resetButton);
+        voiceButton = button(R.string.voice, this::toggleVoice);
+        keyboardButton = button(R.string.usb_keyboard, this::keyboard);
+        actions.addView(voiceButton);
+        actions.addView(keyboardButton);
         refreshControls();
         disconnect = button(R.string.disconnect, () -> disconnect(true));
         disconnect.setEnabled(false);
         actions.addView(disconnect);
+        actions.addView(button(R.string.full_screen, () -> setFullscreen(!fullscreen)));
         actions.addView(button(R.string.diagnostics, this::showDiagnostics));
         root.addView(scroller(actions));
         setContentView(root);
@@ -265,8 +292,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         int availableWidth = screen.getWidth();
         int availableHeight = screen.getHeight();
         if (availableWidth <= 0 || availableHeight <= 0) return;
-        float scale = Math.min(availableWidth / (float) width, availableHeight / (float) height);
-        int w = Math.round(width * scale), h = Math.round(height * scale);
+        int rotation = preferences.getInt("rotation", 0) * 90;
+        projection.setRotation(rotation);
+        ScreenProfile.Size layout = ScreenProfile.layout(width, height, availableWidth, availableHeight,
+                rotation, preferences.getBoolean("fill", false));
+        int w = layout.width(), h = layout.height();
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) projection.getLayoutParams();
         if (params.width != w || params.height != h) {
             params.width = w;
@@ -275,8 +305,34 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
     }
 
+    private void setFullscreen(boolean enabled) {
+        fullscreen = enabled;
+        for (int i = 0; i < content.getChildCount(); i++) {
+            View child = content.getChildAt(i);
+            if (child != screen) child.setVisibility(enabled ? View.GONE : View.VISIBLE);
+        }
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                controller.setSystemBarsBehavior(android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                if (enabled) controller.hide(WindowInsets.Type.systemBars());
+                else controller.show(WindowInsets.Type.systemBars());
+            }
+        } else {
+            int flags = View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY;
+            content.setSystemUiVisibility(enabled ? flags : 0);
+        }
+        content.requestApplyInsets();
+    }
+
+    @Override public void onBackPressed() {
+        if (fullscreen) setFullscreen(false);
+        else super.onBackPressed();
+    }
+
     private void selectProtocol(boolean usb) {
-        String[] ids = usb ? new String[]{"carlife", "carbit", "welink"} : new String[]{"carlife", "carbit"};
+        String[] ids = usb ? new String[]{"carlife", "carbit", "welink"} : new String[]{"carlife", "carbit", "hicar", "iccoa"};
         String[] labels = new String[ids.length];
         for (int i = 0; i < ids.length; i++) labels[i] = protocolName(ids[i]);
         new AlertDialog.Builder(this).setTitle(usb ? R.string.connect_usb : R.string.connect_wifi)
@@ -284,7 +340,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                     String protocol = ids[i];
                     if (usb) selectUsb(protocol);
                     else if (protocol.equals("carlife")) showWifi();
-                    else selectCarbitAddress();
+                    else if (protocol.equals("iccoa")) startIccoa();
+                    else selectLocalAddress(protocol);
                 }).setNegativeButton(R.string.cancel, null).show();
     }
 
@@ -292,11 +349,74 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         return switch (protocol) {
             case "carbit" -> "CarbitLink";
             case "welink" -> "WeLink A1";
+            case "hicar" -> "Huawei HiCar";
+            case "iccoa" -> "ICCOA CarLink";
             default -> "CarLife";
         };
     }
 
-    private void selectCarbitAddress() {
+    private void startIccoa() {
+        if (!IccoaReceiver.sdkPresent()) {
+            new AlertDialog.Builder(this).setTitle("ICCOA CarLink").setMessage(R.string.iccoa_sdk_missing)
+                    .setPositiveButton(R.string.done, null).show();
+            return;
+        }
+        List<String> permissions = new ArrayList<>();
+        if (Build.VERSION.SDK_INT >= 31) {
+            permissions.add(Manifest.permission.BLUETOOTH_ADVERTISE);
+            permissions.add(Manifest.permission.BLUETOOTH_CONNECT);
+            permissions.add(Manifest.permission.BLUETOOTH_SCAN);
+        }
+        if (Build.VERSION.SDK_INT >= 33) permissions.add(Manifest.permission.NEARBY_WIFI_DEVICES);
+        else {
+            permissions.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+            permissions.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (permissions.stream().anyMatch(name -> checkSelfPermission(name) != PackageManager.PERMISSION_GRANTED)) {
+            requestPermissions(permissions.toArray(new String[0]), REQUEST_ICCOA);
+            return;
+        }
+        openIccoa();
+    }
+
+    private void openIccoa() {
+        int token = begin("Wi-Fi Direct", "iccoa");
+        if (token < 0) return;
+        Launch launch = launchSettings();
+        width = launch.width();
+        height = launch.height();
+        frameRate = launch.fps();
+        fitProjection();
+        iccoa = new IccoaReceiver(this, new IccoaReceiver.Ui() {
+            @Override public void waiting() {
+                if (!active(token)) return;
+                connected = false;
+                refreshControls();
+                pairing.setText("");
+                setStatus(getString(R.string.iccoa_waiting));
+            }
+
+            @Override public void pairing(String pin, String name) {
+                if (active(token)) pairing.setText(getString(R.string.iccoa_pin, pin));
+            }
+
+            @Override public void playing() {
+                if (!active(token)) return;
+                connected = true;
+                refreshControls();
+                pairing.setText("");
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                setStatus(getString(R.string.streaming, protocolName("iccoa"), width, height, frameRate));
+            }
+
+            @Override public void failed(String reason) {
+                finishSession(token, reason);
+            }
+        }, surface, width, height);
+        iccoa.start(frameRate, getResources().getDisplayMetrics().densityDpi);
+    }
+
+    private void selectLocalAddress(String protocol) {
         List<String> addresses = new ArrayList<>();
         try {
             var interfaces = NetworkInterface.getNetworkInterfaces();
@@ -313,12 +433,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             addHistory(errorText(error));
         }
         if (addresses.isEmpty()) {
-            new AlertDialog.Builder(this).setTitle("CarbitLink").setMessage(R.string.no_interface)
+            new AlertDialog.Builder(this).setTitle(protocolName(protocol)).setMessage(protocol.equals("hicar") ? R.string.hicar_ncm : R.string.no_interface)
                     .setPositiveButton(R.string.done, null).show();
             return;
         }
         new AlertDialog.Builder(this).setTitle(R.string.local_address).setItems(addresses.toArray(new String[0]),
-                (dialog, index) -> beginWifi(addresses.get(index), "carbit"))
+                (dialog, index) -> beginWifi(addresses.get(index), protocol))
                 .setNegativeButton(R.string.cancel, null).show();
     }
 
@@ -429,8 +549,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 try {
                     UsbPort port = UsbPort.open(usbManager, device);
                     try {
+                        if (!active(token)) return;
+                        activeUsb = port;
                         runReceiver(token, settings, "run_usb", port);
                     } finally {
+                        if (activeUsb == port) activeUsb = null;
                         port.close();
                     }
                 } catch (IOException | RuntimeException error) {
@@ -473,13 +596,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
 
     private void beginWifi(String host, String protocol) {
-        int token = begin("Wi-Fi", protocol);
+        int token = begin(protocol.equals("hicar") ? "USB NCM" : "Wi-Fi", protocol);
         if (token < 0) return;
         localAddress = host.split("/", 2)[0];
         Launch settings = launchSettings();
         sessions.execute(() -> {
             WifiManager wifi = getApplicationContext().getSystemService(WifiManager.class);
-            WifiManager.MulticastLock lock = protocol.equals("carbit") && wifi != null
+            WifiManager.MulticastLock lock = !protocol.equals("carlife") && wifi != null
                     ? wifi.createMulticastLock("DriveBridge CarbitLink") : null;
             try {
                 if (lock != null) lock.acquire();
@@ -492,12 +615,24 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         });
     }
 
-    private record Launch(int width, int height, int fps, boolean honda, String touch, String protocol) {}
+    private record Launch(int width, int height, int fps, boolean honda, String touch, String protocol,
+                          String version, String channel, String cuid, String registration, boolean encrypt) {}
 
     private Launch launchSettings() {
-        int[] size = SIZES[preferences.getInt("resolution", 0)];
-        return new Launch(size[0], size[1], RATES[preferences.getInt("fps", 0)],
-                preferences.getInt("profile", 0) == 0, TOUCH_PROFILES[touchMode], liveProtocol);
+        ScreenProfile.Size size = ScreenProfile.select(preferences.getInt("screen_profile", 0),
+                preferences.getInt("custom_width", 1280), preferences.getInt("custom_height", 720),
+                screen.getWidth(), screen.getHeight(), preferences.getInt("rotation", 0) * 90);
+        int profile = preferences.getInt("profile", 0);
+        File registration = registrationFile();
+        return new Launch(size.width(), size.height(), RATES[preferences.getInt("fps", 0)],
+                profile == 0, TOUCH_PROFILES[touchMode], liveProtocol, AUTH_VERSIONS[profile],
+                preferences.getString("auth_channel", ""), carlifeIdentity(),
+                registration.isFile() ? registration.getAbsolutePath() : "", preferences.getBoolean("encrypt", false));
+    }
+
+    private String carlifeIdentity() {
+        String issued = preferences.getString("auth_cuid", "");
+        return issued.isEmpty() ? preferences.getString("local_cuid", "") : issued;
     }
 
     private int begin(String transport, String protocol) {
@@ -508,6 +643,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         liveProtocol = protocol;
         touchMode = preferences.getInt("touch", 0);
         if (!protocol.equals("carlife") && touchMode == 2) touchMode = 0;
+        if (protocol.equals("iccoa")) touchMode = 2;
+        if (protocol.equals("hicar")) touchMode = 1;
         disconnect.setEnabled(true);
         detail.setText("");
         playback = new Playback(surface);
@@ -525,15 +662,21 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         SessionSink sink = new SessionSink(token, player);
         PyObject engine = settings.protocol().equals("carlife")
                 ? python("android_receiver").callAttr("Receiver", sink, settings.width(), settings.height(),
-                        settings.fps(), settings.honda(), settings.touch())
+                        settings.fps(), settings.honda(), settings.touch(), settings.version(), settings.channel(),
+                        settings.cuid(), settings.registration(), settings.encrypt())
                 : python("android_alternate").callAttr("Alternate", sink, settings.width(), settings.height(),
-                        settings.fps(), settings.protocol(), settings.touch());
+                        settings.fps(), settings.protocol(), settings.touch(),
+                        new File(getApplicationInfo().nativeLibraryDir, "libhsd_hicar_auth.so").getAbsolutePath(),
+                        new File(getFilesDir(), "hicar-pairing").getAbsolutePath());
         if (!active(token)) return;
         receiver = engine;
+        activeSink = sink;
         try {
             if (active(token)) engine.callAttr(method, argument);
         } finally {
             if (receiver == engine) receiver = null;
+            if (activeSink == sink) activeSink = null;
+            sink.mic.close();
         }
     }
 
@@ -571,7 +714,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         int count = event.getPointerCount();
         if (count > maximum) {
             // Finish the old gesture before accepting a different contact count.
-            control("cancel_touch");
+            if (iccoa != null) iccoa.touch(MotionEvent.ACTION_CANCEL,
+                    new int[]{event.getPointerId(0)}, new int[]{0}, new int[]{0});
+            else control("cancel_touch");
             acceptedGesture = false;
             return true;
         }
@@ -586,17 +731,14 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         for (int i = 0; i < count; i++) {
             int rawId = event.getPointerId(i);
             ids[i] = profile == 0 ? (rawId == legacyContact[0] ? 0 : 1) : rawId;
-            xs[i] = scaleCoordinate(event.getX(i), projection.getWidth(), width);
-            ys[i] = scaleCoordinate(event.getY(i), projection.getHeight(), height);
+            xs[i] = ScreenProfile.coordinate(event.getX(i), projection.getWidth(), width);
+            ys[i] = ScreenProfile.coordinate(event.getY(i), projection.getHeight(), height);
         }
-        control("touch", action, index, ids, xs, ys);
+        if (iccoa != null) iccoa.touch(event.getAction(), ids, xs, ys);
+        else control("touch", action, index, ids, xs, ys);
         if (profile == 0 && action == MotionEvent.ACTION_POINTER_UP) legacyContact[ids[index]] = -1;
         if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) acceptedGesture = false;
         return true;
-    }
-
-    private static int scaleCoordinate(float value, int view, int stream) {
-        return Math.max(0, Math.min(stream - 1, Math.round(value * stream / Math.max(1, view))));
     }
 
     private void settings() {
@@ -604,22 +746,203 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         LinearLayout options = column();
         options.setPadding(dp(22), 0, dp(22), dp(10));
         scroll.addView(options);
-        Spinner resolution = select(options, R.string.format, RESOLUTIONS, "resolution");
+        String[] resolutions = new String[ScreenProfile.PRESETS.length + 1];
+        resolutions[0] = getString(R.string.auto_display);
+        for (int i = 1; i < ScreenProfile.PRESETS.length; i++) {
+            int[] size = ScreenProfile.PRESETS[i];
+            resolutions[i] = getString(R.string.resolution_value, size[0], size[1]);
+        }
+        resolutions[ScreenProfile.CUSTOM] = getString(R.string.custom_display);
+        Spinner resolution = select(options, R.string.format, resolutions, "screen_profile");
+        LinearLayout dimensions = row();
+        EditText customWidth = dimension(dimensions, R.string.custom_width, "custom_width", 1280);
+        EditText customHeight = dimension(dimensions, R.string.custom_height, "custom_height", 720);
+        options.addView(dimensions);
+        dimensions.setVisibility(resolution.getSelectedItemPosition() == ScreenProfile.CUSTOM ? View.VISIBLE : View.GONE);
+        resolution.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent) {}
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent, View view, int i, long id) {
+                dimensions.setVisibility(i == ScreenProfile.CUSTOM ? View.VISIBLE : View.GONE);
+            }
+        });
+        Spinner rotation = select(options, R.string.rotation, new String[]{"0°", "90°", "180°", "270°"}, "rotation");
+        Spinner scale = select(options, R.string.scaling,
+                new String[]{getString(R.string.fit), getString(R.string.fill)}, "scale");
         Spinner fps = select(options, R.string.fps, new String[]{"30", "24", "25", "60"}, "fps");
-        Spinner profile = select(options, R.string.profile, new String[]{"CarLife v2 · Honda", "CarLife v1"}, "profile");
+        Spinner profile = select(options, R.string.profile,
+                new String[]{"CarLife v2 · Honda", "CarLife v1", "CarLife 2.1", "CarLife 3.0", "CarLife 3.1",
+                        "CarLife 4.0", "CarLife 4.1"}, "profile");
+        EditText channel = credential(options, R.string.auth_channel, "auth_channel");
+        EditText cuid = credential(options, R.string.auth_cuid, "auth_cuid");
+        Switch encrypted = new Switch(this);
+        encrypted.setText(R.string.require_encryption);
+        encrypted.setChecked(preferences.getBoolean("encrypt", false));
+        options.addView(encrypted);
+        options.addView(button(R.string.import_registration, () -> {
+            Intent select = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            select.setType("*/*");
+            select.addCategory(Intent.CATEGORY_OPENABLE);
+            startActivityForResult(select, REQUEST_REGISTRATION);
+        }));
+        options.addView(button(R.string.clear_registration, () -> {
+            new AtomicFile(registrationFile()).delete();
+            Toast.makeText(this, R.string.registration_removed, Toast.LENGTH_SHORT).show();
+        }));
         Spinner touch = select(options, R.string.touch_profile, new String[]{"Legacy dual", "Legacy single", "Action3"}, "touch");
         Switch muted = new Switch(this);
         muted.setText(R.string.mute);
         muted.setChecked(preferences.getBoolean("muted", false));
         options.addView(muted);
         options.addView(text(getString(R.string.mode_reconnect), 13, SECONDARY));
-        new AlertDialog.Builder(this).setTitle(R.string.settings).setView(scroll)
-                .setNegativeButton(R.string.cancel, null).setPositiveButton(R.string.done, (dialog, action) -> {
-                    preferences.edit().putInt("resolution", resolution.getSelectedItemPosition())
-                            .putInt("fps", fps.getSelectedItemPosition()).putInt("profile", profile.getSelectedItemPosition())
-                            .putInt("touch", touch.getSelectedItemPosition()).putBoolean("muted", muted.isChecked()).apply();
-                    if (playback != null) playback.setMuted(muted.isChecked());
-                }).show();
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(R.string.settings).setView(scroll)
+                .setNegativeButton(R.string.cancel, null).setPositiveButton(R.string.done, null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            int w = preferences.getInt("custom_width", 1280), h = preferences.getInt("custom_height", 720);
+            if (resolution.getSelectedItemPosition() == ScreenProfile.CUSTOM) {
+                try {
+                    w = Integer.parseInt(customWidth.getText().toString());
+                    h = Integer.parseInt(customHeight.getText().toString());
+                    ScreenProfile.validate(w, h);
+                } catch (IllegalArgumentException error) {
+                    customWidth.setError(getString(R.string.invalid_resolution));
+                    return;
+                }
+            }
+            preferences.edit().putInt("screen_profile", resolution.getSelectedItemPosition())
+                    .putInt("custom_width", w).putInt("custom_height", h)
+                    .putInt("rotation", rotation.getSelectedItemPosition())
+                    .putInt("scale", scale.getSelectedItemPosition()).putBoolean("fill", scale.getSelectedItemPosition() == 1)
+                    .putInt("fps", fps.getSelectedItemPosition()).putInt("profile", profile.getSelectedItemPosition())
+                    .putString("auth_channel", channel.getText().toString().trim())
+                    .putString("auth_cuid", cuid.getText().toString().trim()).putBoolean("encrypt", encrypted.isChecked())
+                    .putInt("touch", touch.getSelectedItemPosition()).putBoolean("muted", muted.isChecked()).apply();
+            if (playback != null) playback.setMuted(muted.isChecked());
+            fitProjection();
+            dialog.dismiss();
+        }));
+        dialog.show();
+    }
+
+    private EditText dimension(LinearLayout parent, int label, String key, int fallback) {
+        EditText input = new EditText(this);
+        input.setHint(label);
+        input.setContentDescription(getString(label));
+        input.setInputType(InputType.TYPE_CLASS_NUMBER);
+        input.setSingleLine();
+        input.setText(Integer.toString(preferences.getInt(key, fallback)));
+        parent.addView(input, new LinearLayout.LayoutParams(0, -2, 1));
+        return input;
+    }
+
+    private EditText credential(LinearLayout parent, int label, String key) {
+        EditText input = new EditText(this);
+        input.setSingleLine();
+        input.setHint(label);
+        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(128)});
+        input.setText(preferences.getString(key, ""));
+        parent.addView(input);
+        return input;
+    }
+
+    private File registrationFile() {
+        return new File(getFilesDir(), "carlife-registration.json");
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request != REQUEST_REGISTRATION || result != RESULT_OK || data == null || data.getData() == null) return;
+        try (var stream = getContentResolver().openInputStream(data.getData())) {
+            if (stream == null) throw new IOException("Missing registration stream");
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            byte[] buffer = new byte[4096];
+            for (int n; (n = stream.read(buffer)) > 0;) {
+                if (bytes.size() + n > 32768) throw new IOException("Registration file exceeds 32 KiB");
+                bytes.write(buffer, 0, n);
+            }
+            org.json.JSONObject document = new org.json.JSONObject(bytes.toString("UTF-8"));
+            if (!document.has("certificate") && !document.has("uuid")) throw new IOException("Missing registration fields");
+            AtomicFile file = new AtomicFile(registrationFile());
+            var output = file.startWrite();
+            try {
+                bytes.writeTo(output);
+                file.finishWrite(output);
+            } catch (IOException failed) {
+                file.failWrite(output);
+                throw failed;
+            }
+            Toast.makeText(this, R.string.registration_saved, Toast.LENGTH_SHORT).show();
+        } catch (IOException | org.json.JSONException error) {
+            Toast.makeText(this, R.string.registration_invalid, Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void toggleVoice() {
+        if (!connected || !liveProtocol.equals("carlife")) return;
+        if (microphoneAllowed) {
+            microphoneAllowed = false;
+            SessionSink sink = activeSink;
+            if (sink != null) sink.stopMicrophone();
+            control("key", 0x22);
+            voiceButton.setText(R.string.voice);
+        } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            enableVoice();
+        } else {
+            microphoneRequestGeneration = generation;
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, REQUEST_MIC);
+        }
+    }
+
+    private void enableVoice() {
+        microphoneAllowed = true;
+        voiceButton.setText(R.string.stop_voice);
+        control("key", 0x21);
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(request, permissions, grants);
+        if (request == REQUEST_MIC && microphoneRequestGeneration == generation &&
+                connected && grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) enableVoice();
+        if (request == REQUEST_ICCOA && grants.length > 0) {
+            for (int grant : grants) {
+                if (grant != PackageManager.PERMISSION_GRANTED) {
+                    Toast.makeText(this, R.string.iccoa_permissions, Toast.LENGTH_LONG).show();
+                    return;
+                }
+            }
+            openIccoa();
+        }
+    }
+
+    private void keyboard() {
+        UsbPort port = activeUsb;
+        if (!connected || port == null) return;
+        int token = generation;
+        LinearLayout form = column();
+        form.setPadding(dp(22), 0, dp(22), dp(10));
+        Spinner layout = select(form, R.string.keyboard_layout, new String[]{"US", "RU"}, "keyboard_layout");
+        EditText input = new EditText(this);
+        input.setHint(R.string.keyboard_hint);
+        input.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(4096)});
+        form.addView(input);
+        new AlertDialog.Builder(this).setTitle(R.string.usb_keyboard).setView(form)
+                .setNegativeButton(R.string.cancel, null).setPositiveButton(R.string.send, (dialog, button) -> {
+            String value = input.getText().toString();
+            String locale = layout.getSelectedItemPosition() == 0 ? "us" : "ru";
+            discovery.execute(() -> {
+                try {
+                    if (!active(token)) return;
+                    PyObject codec = python("hu_lab.keyboard_reports");
+                    byte[] reports = codec.callAttr("packed_reports", value, locale).toJava(byte[].class);
+                    byte[] descriptor = codec.get("KEYBOARD_REPORT_DESCRIPTOR").toJava(byte[].class);
+                    if (reports.length > 0) port.sendKeyboard(descriptor, reports, () -> active(token));
+                } catch (IOException | RuntimeException failure) {
+                    main.post(() -> {
+                        if (active(token)) Toast.makeText(this, errorText(failure), Toast.LENGTH_LONG).show();
+                    });
+                }
+            });
+        }).show();
     }
 
     private Spinner select(LinearLayout parent, int title, String[] choices, String key) {
@@ -649,6 +972,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             demo.setOnPreparedListener(player -> {
                 if (!active(token)) return;
                 setStatus(getString(R.string.demo_running));
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 detail.setText(R.string.demo_playing);
                 player.start();
             });
@@ -666,7 +990,18 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         generation++;
         permissionPending = false;
         permissionDevice = null;
+        if (iccoa != null) {
+            iccoa.close();
+            iccoa = null;
+        }
+        if (pairing != null) pairing.setText("");
         connected = false;
+        microphoneAllowed = false;
+        activeUsb = null;
+        SessionSink oldSink = activeSink;
+        activeSink = null;
+        if (oldSink != null) stopping.execute(oldSink.mic::close);
+        if (voiceButton != null) voiceButton.setText(R.string.voice);
         localAddress = null;
         if (resetButton != null) refreshControls();
         acceptedGesture = false;
@@ -707,9 +1042,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
 
     private void refreshControls() {
-        homeButton.setEnabled(connected && !liveProtocol.equals("carbit"));
+        homeButton.setEnabled(connected && !liveProtocol.equals("carbit") && !liveProtocol.equals("iccoa"));
         backButton.setEnabled(homeButton.isEnabled());
         resetButton.setEnabled(connected && liveProtocol.equals("carlife"));
+        voiceButton.setEnabled(resetButton.isEnabled());
+        keyboardButton.setEnabled(resetButton.isEnabled() && activeUsb != null);
     }
 
     private void setStatus(String value) {
@@ -723,7 +1060,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     }
 
     private void showDiagnostics() {
-        String report = getString(R.string.app_name) + " 0.1.0\n" + String.join("\n", history)
+        String report = getString(R.string.app_name) + " 0.2.0\n" + String.join("\n", history)
                 + (detail.length() == 0 ? "" : "\n" + detail.getText());
         ScrollView scroll = new ScrollView(this);
         TextView reportText = text(report, 14, Color.WHITE);
@@ -796,6 +1133,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     public final class SessionSink {
         private final int token;
         private final Playback player;
+        private final MicCapture mic = new MicCapture();
         private long decoded;
 
         SessionSink(int token, Playback player) {
@@ -815,7 +1153,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     setStatus(getString(R.string.streaming, protocolName(liveProtocol), width, height, frameRate));
                 } else if (stage.equals("wait_phone")) {
-                    setStatus(getString(R.string.wait_alternate, localAddress));
+                    setStatus(getString(liveProtocol.equals("hicar") ? R.string.wait_hicar : R.string.wait_alternate,
+                            localAddress));
                 } else {
                     setStatus(getString(R.string.negotiating));
                 }
@@ -851,6 +1190,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             if (active(token)) player.audio(channel, payload);
         }
 
+        public void aac(byte[] payload, int rate, int channels) throws IOException {
+            if (active(token)) player.aac(payload, rate, channels);
+        }
+
         public void audioControl(int channel, String action) {
             if (active(token)) player.audioControl(channel, action);
         }
@@ -870,6 +1213,18 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             } catch (GeneralSecurityException error) {
                 return false;
             }
+        }
+
+        public boolean startMicrophone() {
+            return active(token) && microphoneAllowed && mic.start(MainActivity.this);
+        }
+
+        public byte[] microphonePacket() {
+            return active(token) && microphoneAllowed ? mic.packet() : null;
+        }
+
+        public void stopMicrophone() {
+            mic.stop();
         }
 
         public void finished(String message) {

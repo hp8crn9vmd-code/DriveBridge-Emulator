@@ -1,6 +1,7 @@
 """Connect the HSD WeLink A1 and EasyConnection receivers to Android."""
 import asyncio
 from contextlib import ExitStack
+from pathlib import Path
 import re
 import time
 from types import SimpleNamespace
@@ -17,12 +18,15 @@ class BulkStream(UsbStream):
 
 
 class Alternate:
-    def __init__(self, sink, width, height, fps, profile, touch_profile):
+    def __init__(self, sink, width, height, fps, profile, touch_profile, library="", store=""):
         self.sink = sink
         self.config = SimpleNamespace(width=width, height=height, fps=fps, host="", prefix_length=24)
         self.session = SimpleNamespace(width=width, height=height, state="CONNECTING")
         self.profile = profile
-        self.single = touch_profile == "LEGACY_SINGLE"
+        self.single = profile == "hicar" or touch_profile == "LEGACY_SINGLE"
+        self.hicar_library = library
+        self.pairing_dir = Path(store) if store else None
+        self.peer = None
         self.state_since = time.monotonic()
         self.sock = self.loop = self.task = self.input_handler = None
         self.running = True
@@ -65,7 +69,10 @@ class Alternate:
         self.loop = asyncio.get_running_loop()
         self.task = asyncio.current_task()
         self.inputs = asyncio.Queue(64)
-        receiver = carbit_receiver if self.profile == "carbit" else welink_receiver
+        if self.profile == "hicar":
+            from hu_lab.hicar import receiver
+        else:
+            receiver = carbit_receiver if self.profile == "carbit" else welink_receiver
         with ExitStack() as self.resources:
             tasks = (asyncio.create_task(receiver.run(self)), asyncio.create_task(self.send_inputs()))
             try:
@@ -137,6 +144,10 @@ class Alternate:
         self.audio_packets += 1
         self.sink.audio(lane, data)
 
+    def aac(self, data, rate, channels):
+        self.audio_packets += 1
+        self.sink.aac(data, rate, channels)
+
     def verify_carbit(self, key, signature, expected):
         return self.sink.verifyCarbit(key, signature, expected)
 
@@ -181,5 +192,5 @@ class Alternate:
             self.contacts.clear()
 
     def key(self, code):
-        if self.profile == "welink" and code in (1, 14):
+        if self.profile in ("welink", "hicar") and code in (1, 14):
             self.enqueue([("key", "home" if code == 1 else "back")])

@@ -38,3 +38,7 @@ The Baidu CarLife icon comes from the official Baidu App Store listing. The orig
 ## Huawei HiCar interoperability
 
 Nearby, HiChain binding, DMSDP, HiSight, UIBC and AAC framing are adapted from the MIT-licensed [CarLink receiver](https://github.com/Aki894/CarLink/tree/6210b2fcfdcaa7da334683f09b15d51369eef440/experiments/hicar). The desktop receiver adds wired discovery, pairing and Qt playback. OpenHarmony DeviceAuth and HUKS, bounds checking functions, Mbed TLS, cJSON and OpenSSL are linked into the desktop native library. Pinned revisions are in `native/hicar/dependency-lock.json`. Notices ship in `licenses/HiCar`.
+
+## Android distribution
+
+The Android port uses Chaquopy/CPython, Python cryptography with its bundled dependencies, and Android system media APIs. Their own license information accompanies the dependency bundles. The HiCar libraries are rebuilt for Android from the same pinned OpenHarmony DeviceAuth, HUKS, SecureC, Mbed TLS, cJSON and OpenSSL sources. The shipped notices reside in `app/src/main/assets/licenses/HiCar/`. ICCOA’s separately supplied SDK is subject to its provider license and is absent from the public Android APK.

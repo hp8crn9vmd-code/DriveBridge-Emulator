@@ -8,7 +8,7 @@ from hu_lab.audio import PcmFormat, MEDIA_INIT, MEDIA_DATA, MEDIA_PAUSE, MEDIA_R
 from hu_lab.audio import TTS_INIT, TTS_DATA, TTS_STOP
 from hu_lab.cluster import DesktopClusterSession
 from hu_lab.honda_reference import HondaReferenceSession
-from hu_lab.protocol import (CMD, FrameParser, Packet, ProtocolError, HUSession, VIDEO, VIDEO_DATA,
+from hu_lab.protocol import (CMD, VR, FrameParser, Packet, ProtocolError, HUSession, VIDEO, VIDEO_DATA,
                              VIDEO_HEARTBEAT, TOUCH, HARD_KEY, protobuf)
 from hu_lab.touch import TouchFrame, TouchTracker, Pointer, encode_touch, CANCEL, MOVE
 from hu_lab.wireless import TCP6Stream, discover_phones
@@ -37,6 +37,13 @@ AUDIO = {
 }
 
 
+def android_bytes(data):
+    try:
+        return bytes(data)
+    except ValueError:
+        return bytes(value & 0xff for value in data)
+
+
 class UsbStream:
     def __init__(self, port):
         self.port = port
@@ -48,11 +55,7 @@ class UsbStream:
             return b""
         if not len(data):
             raise socket.timeout()
-        try:
-            return bytes(data)
-        except ValueError:
-            # Some Java byte-array wrappers expose signed values to Python.
-            return bytes(value & 0xff for value in data)
+        return android_bytes(data)
 
     def sendall(self, data):
         # The phone accessory reads the outer header and the body separately.
@@ -68,10 +71,23 @@ def nearby_phones():
 
 
 class Receiver:
-    def __init__(self, sink, width, height, fps, honda, touch_profile):
+    def __init__(self, sink, width, height, fps, honda, touch_profile,
+                 version="", channel="", cuid="", registration="", require_encryption=False):
         self.sink = sink
-        self.session = (HondaSession(width, height, fps) if honda else
-                        BasicSession(width, height, fps, allow_mode_fallback=True))
+        self.auth_error = ()
+        self.advanced = bool(version)
+        if self.advanced:
+            from hu_lab.modern import AuthError, ModernSession, VERSIONS, load_oem_registration
+            self.auth_error = AuthError
+            self.session = ModernSession(width, height, fps, version=VERSIONS["carlife-" + version],
+                    channel=channel, cuid=cuid, multitouch=touch_profile != "LEGACY_SINGLE", theme=0,
+                    allow_mode_fallback=True, require_encryption=require_encryption,
+                    registration=load_oem_registration(registration, channel))
+        else:
+            self.session = (HondaSession(width, height, fps) if honda else
+                            BasicSession(width, height, fps, allow_mode_fallback=True))
+        self.mic_active = False
+        self.mic_timestamp = 0
         self.touch_profile = touch_profile
         self.touch_tracker = TouchTracker()
         self.commands = deque()
@@ -115,7 +131,8 @@ class Receiver:
             stream.close()
 
     def run_wifi(self, host):
-        self.run(lambda: TCP6Stream.connect(host), True)
+        self.run(lambda: TCP6Stream.connect(host, try_update=True) if self.advanced
+                 else TCP6Stream.connect(host), True)
 
     def run_usb(self, port):
         self.run(lambda: UsbStream(port), False)
@@ -127,7 +144,7 @@ class Receiver:
             if self.stopped.is_set():
                 return
             if wifi:
-                self.stream.settimeout(.2)
+                self.stream.settimeout(.04)
             parser = FrameParser()
             started = time.monotonic()
             deadline = started + 10
@@ -140,8 +157,16 @@ class Receiver:
                 now = time.monotonic()
                 if self.session.state in ("WAIT_VERSION", "WAIT_INIT") and now >= deadline:
                     raise TimeoutError("CarLife: version or video negotiation timed out")
+                if self.advanced:
+                    self.session.check_deadline()
+                before_commands = self.session.state
                 self.flush_commands()
-                if now >= next_heartbeat and wifi and self.session.state == "STREAMING":
+                if self.session.state != before_commands and self.session.state == "WAIT_INIT":
+                    deadline = time.monotonic() + 10
+                if self.mic_active:
+                    self.flush_microphone()
+                if now >= next_heartbeat and (wifi or self.advanced) and self.session.state in (
+                        ("WAIT_AUTH", "WAIT_INIT", "STREAMING") if self.advanced else ("STREAMING",)):
                     self.send(Packet(VIDEO, VIDEO_HEARTBEAT))
                     next_heartbeat = now + 1
                 if self.session.state == "STREAMING" and now >= next_stats:
@@ -157,7 +182,18 @@ class Receiver:
                     break
                 for packet in parser.feed(data):
                     before = self.session.state
-                    for reply in self.session.receive(packet):
+                    if self.advanced:
+                        packet = self.session.crypto.transform(packet, outbound=False)
+                    try:
+                        replies = self.session.receive(packet)
+                    except self.auth_error as error:
+                        if error.reply is not None:
+                            try:
+                                self.send(error.reply)
+                            except (OSError, ProtocolError):
+                                pass
+                        raise
+                    for reply in replies:
                         self.send(reply)
                     if self.session.state != before:
                         deadline = time.monotonic() + 10
@@ -171,13 +207,26 @@ class Receiver:
                 message = str(error) or type(error).__name__
         finally:
             self.stopped.set()
+            if self.mic_active:
+                self.sink.stopMicrophone()
             if self.stream:
                 self.stream.close()
                 self.stream = None
             self.sink.finished(message)
 
     def send(self, packet):
+        if self.advanced:
+            packet = self.session.crypto.transform(packet, outbound=True)
         self.stream.sendall(packet.encode())
+
+    def flush_microphone(self):
+        for _ in range(8):
+            data = self.sink.microphonePacket()
+            if data is None or not len(data):
+                break
+            pcm = android_bytes(data)
+            self.send(Packet(VR, 0x58001, pcm, self.mic_timestamp))
+            self.mic_timestamp += len(pcm) // 32
 
     def flush_commands(self):
         with self.command_lock:
@@ -216,6 +265,15 @@ class Receiver:
             self.send(encode_touch(cancel, self.touch_profile))
 
     def consume(self, packet):
+        if packet.message == 0x10024 and self.session.state == "STREAMING":
+            if not self.mic_active:
+                self.mic_timestamp = 0
+            self.mic_active = self.sink.startMicrophone()
+            return
+        if packet.message == 0x10023 and self.mic_active:
+            self.mic_active = False
+            self.sink.stopMicrophone()
+            return
         if packet.message == VIDEO_DATA and packet.payload and self.session.state == "STREAMING":
             self.frames += 1
             self.video_bytes += len(packet.payload)

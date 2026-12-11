@@ -5,13 +5,14 @@ plugins {
 android {
     namespace 'com.drivebridge.emulator'
     compileSdk 35
+    packaging { jniLibs { useLegacyPackaging = true } }
 
     defaultConfig {
         applicationId 'com.drivebridge.emulator'
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName '0.1.0'
+        versionCode 2
+        versionName '0.2.0'
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
     compileOptions {
@@ -22,10 +23,12 @@ android {
 chaquopy {
     defaultConfig {
         version = '3.11'
+        pip { install 'cryptography==42.0.8' }
     }
 }
 dependencies {
     implementation 'androidx.core:core:1.15.0'
+    testImplementation 'junit:junit:4.13.2'
 }
 
 def noticesDir = layout.buildDirectory.dir('generated/legalAssets')
@@ -37,3 +40,17 @@ def stageNotices = tasks.register('stageNotices', Sync) {
 }
 android.sourceSets.main.assets.srcDir(noticesDir)
 tasks.named('preBuild').configure { dependsOn stageNotices }
+
+// An authorized provider can supply CarLink binary dependencies for a local build.
+if (providers.gradleProperty('iccoaSdkDir').isPresent()) {
+    def sdkDirectory = file(providers.gradleProperty('iccoaSdkDir').get())
+    def sdkLibraries = fileTree(sdkDirectory) { include '*.aar', '*.jar' }
+    if (sdkLibraries.isEmpty()) {
+        throw new GradleException('iccoaSdkDir must contain the authorized receiver SDK AAR and its dependencies.')
+    }
+    dependencies {
+        implementation sdkLibraries
+        implementation 'androidx.room:room-runtime:2.4.3'
+    }
+    android.sourceSets.main.assets.srcDir(new File(sdkDirectory, 'assets'))
+}

@@ -124,6 +124,47 @@ public final class UsbPort {
         writePart(body, 0, body.length, deadline);
     }
 
+    synchronized void sendKeyboard(byte[] descriptor, byte[] reports, java.util.function.BooleanSupplier active) throws IOException {
+        if (descriptor.length == 0 || descriptor.length > 128 || reports.length % 8 != 0 || reports.length > 32768) {
+            throw new IOException("Invalid USB HID keyboard report");
+        }
+        final int id = 1;
+        byte[] release = new byte[8];
+        hid(54, id, descriptor.length, null);
+        try {
+            for (int at = 0; at < descriptor.length; at += 64) {
+                hid(56, id, at, Arrays.copyOfRange(descriptor, at, Math.min(at + 64, descriptor.length)));
+            }
+            long prepareUntil = SystemClock.elapsedRealtime() + 800;
+            while (active.getAsBoolean()) {
+                try {
+                    hid(57, id, 0, release);
+                    break;
+                } catch (IOException failure) {
+                    if (SystemClock.elapsedRealtime() >= prepareUntil) throw failure;
+                    SystemClock.sleep(25);
+                }
+            }
+            for (int at = 0; at < reports.length && active.getAsBoolean(); at += 8) {
+                hid(57, id, 0, Arrays.copyOfRange(reports, at, at + 8));
+                hid(57, id, 0, release);
+                SystemClock.sleep(10);
+            }
+        } finally {
+            if (!closed.get()) {
+                try { hid(57, id, 0, release); } catch (IOException ignored) {}
+                try { hid(55, id, 0, null); } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    private void hid(int request, int id, int index, byte[] data) throws IOException {
+        int size = data == null ? 0 : data.length;
+        if (closed.get() || connection.controlTransfer(0x40, request, id, index, data, size, 350) != size) {
+            throw new IOException("The USB device did not accept the AOA 2.0 keyboard request");
+        }
+    }
+
     private void writePart(byte[] packet, int offset, int end, long deadline) throws IOException {
         while (offset < end) {
             int remaining = (int) (deadline - SystemClock.elapsedRealtime());
