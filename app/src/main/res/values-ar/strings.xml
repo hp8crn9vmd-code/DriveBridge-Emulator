@@ -9,7 +9,6 @@
     <string name="negotiating">جارٍ التفاوض مع الهاتف على إعدادات الصورة…</string>
     <string name="streaming">%1$s متصل · %2$d × %3$d · %4$d إطار/ث</string>
     <string name="disconnected">تم قطع الاتصال</string>
-    <string name="video_packets">حزم الصورة: %1$d · حزم الصوت: %2$d</string>
     <string name="ip_address">عنوان IP للهاتف</string>
     <string name="wifi_help">فعّل انتظار اتصال CarLife على الهاتف، ثم وصّل الجهازين بالشبكة نفسها.</string>
     <string name="connect">اتصال</string><string name="discover">البحث عن الهاتف</string>
@@ -64,4 +63,8 @@
     <string name="iccoa_waiting">افتح CarLink في الهاتف وابحث عن هذا المستقبل.</string>
     <string name="iccoa_pin">رمز اقتران CarLink: %1$s</string>
     <string name="iccoa_permissions">يلزم منح أذونات البلوتوث والأجهزة القريبة لتشغيل ICCOA.</string>
+    <string name="wait_video">تم الاتصال. في انتظار أول صورة…</string>
+    <string name="no_video_yet">تم الاتصال، ولم يُفك ترميز أي إطار فيديو بعد.</string>
+    <string name="video_failure">توقف فك ترميز الفيديو: %1$s</string>
+    <string name="stream_counters">حزم الفيديو %1$d · الإطارات المفكوكة %2$d · المتجاوزة %3$d · حزم الصوت %4$d</string>
 </resources>

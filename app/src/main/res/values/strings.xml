@@ -9,7 +9,6 @@
     <string name="negotiating">Negotiating video with the phone…</string>
     <string name="streaming">%1$s connected · %2$d × %3$d · %4$d fps</string>
     <string name="disconnected">Disconnected</string>
-    <string name="video_packets">Video packets: %1$d · Audio packets: %2$d</string>
     <string name="ip_address">Phone IP address</string>
     <string name="wifi_help">Enable CarLife Wi-Fi waiting on the phone and connect both devices to the same network.</string>
     <string name="connect">Connect</string><string name="discover">Find phone</string>
@@ -64,4 +63,8 @@
     <string name="iccoa_waiting">Open CarLink on the phone and look for this receiver.</string>
     <string name="iccoa_pin">CarLink pairing code: %1$s</string>
     <string name="iccoa_permissions">Bluetooth and nearby-device permissions are required for ICCOA.</string>
+    <string name="wait_video">Connected. Waiting for the first picture…</string>
+    <string name="no_video_yet">Connected. No video frame decoded yet.</string>
+    <string name="video_failure">Video decoder stopped: %1$s</string>
+    <string name="stream_counters">Video %1$d · Decoded %2$d · Dropped %3$d · Audio %4$d</string>
 </resources>

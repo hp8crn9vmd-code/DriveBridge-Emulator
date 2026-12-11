@@ -2,11 +2,11 @@
 
 Android head-unit emulator based on [HSD HeadUnit Emulator 0.6.0](https://github.com/SadykovIV/HSD-HeadUnit-Emulator/tree/2c125d801e582b48083d9deabc642ec59d23f454). Install it on a second Android phone, tablet or compatible Android box to receive projection from a phone with a matching client.
 
-[Download the Android APK](https://github.com/hp8crn9vmd-code/DriveBridge-Emulator/releases/tag/v0.2.0-android)
+[Download the Android APK](https://github.com/hp8crn9vmd-code/DriveBridge-Emulator/releases/tag/v0.2.1-android)
 
 ## Screen profiles
 
-In **Settings**, select **Auto** to negotiate using the current viewport, a preset for conventional, wide, square or portrait displays, or an even custom resolution. The range is 240–4096 pixels per side with a total limit of 8,847,360 pixels. Choose fit or crop, rotation from 0° to 270°, and the requested frame rate. The phone can negotiate a different supported size. Use **Full screen** to hide controls and Android **Back** to restore them.
+In **Settings**, select **Auto** to negotiate using the current viewport, a preset for conventional, wide, square or portrait displays, or an even custom resolution. The range is 240–4096 pixels per side with a total limit of 8,847,360 pixels. Choose fit or crop, rotation from 0° to 270°, and the requested frame rate. The phone can negotiate a different supported size. The status reports negotiation separately from the first decoded picture. The diagnostic counters show received video, decoded pictures, dropped video and received audio. Use **Full screen** to hide controls and Android **Back** to restore them.
 
 ## Connections
 
@@ -44,7 +44,7 @@ python3 native/hicar/build_android.py --ndk /path/to/android-ndk-r27c \
   --cache /path/to/build-cache --output app/src/main/jniLibs --licenses app/src/main/assets/licenses/HiCar
 ```
 
-Automated checks cover the screen geometry, CarLife negotiation and input over six real loopback channels, USB simulation, mic consent, HID report encoding, RSA/AES negotiation and HiCar encrypted AAC parsing. Hardware USB, HiCar pairing with a physical phone, and ICCOA with a vendor SDK are pending device validation.
+Automated checks cover screen geometry, bounded video and PCM buffering, and lifecycle ordering when changing sessions. CarLife tests use six live loopback sockets and verify that disconnecting the optional update channel leaves projection running. The launch checks also cover USB simulation, microphone consent, HID reports, RSA/AES and HiCar AAC parsing. The Android workflow exercises local demo rendering and streaming from a test CarLife peer. Hardware USB, HiCar pairing with a physical phone, and ICCOA with a vendor SDK are pending device validation.
 
 ## Attribution
 

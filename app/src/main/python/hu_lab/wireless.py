@@ -82,7 +82,7 @@ class InnerChannelParser:
 
 
 class TCP6Stream:
-    """One reader, one writer, six sockets; loss of any channel ends the session."""
+    """Six required projection sockets with an optional, independent update channel."""
     def __init__(self, sockets, host):
         if set(sockets) not in (set(CHANNEL_PORTS), set(CHANNEL_NAMES)):
             raise ValueError("all six CarLife sockets are required")
@@ -97,6 +97,8 @@ class TCP6Stream:
         self.close_lock = threading.Lock()
         self.failure_reason = None
         self.timeout = .5
+        for sock in self.sockets.values():
+            sock.settimeout(.5)
         self.rx_bytes = self.tx_bytes = 0
         self.evidence = dict(backend="TCP6_WIFI", host=host, wire="native_inner_per_channel",
             channels={CHANNEL_NAMES[c]: s.getpeername()[1] for c, s in sockets.items()},
@@ -159,9 +161,9 @@ class TCP6Stream:
     def settimeout(self, timeout):
         if timeout is None or timeout <= 0:
             raise ValueError("Wi-Fi requires a finite positive IO timeout")
+        # recv polls select with this interval. Leave the socket write
+        # deadline independent so polling input quickly does not shorten sends.
         self.timeout = timeout
-        for sock in self.sockets.values():
-            sock.settimeout(timeout)
 
     def sendall(self, data):
         if self.closed.is_set():
@@ -173,7 +175,18 @@ class TCP6Stream:
             for packet in self.outbound.feed(data):
                 channel = packet.channel
                 inner = packet.encode()[8:]
-                self.sockets[packet.channel].sendall(inner)
+                sock = self.sockets.get(channel)
+                if channel == UPDATE:
+                    if sock is not None:
+                        try:
+                            sock.sendall(inner)
+                        except OSError:
+                            self._retire_update(sock)
+                            continue
+                    else:
+                        continue
+                else:
+                    sock.sendall(inner)
                 self.tx_bytes += len(inner)
         except Exception as error:
             if not self._abort(error, channel):
@@ -206,10 +219,17 @@ class TCP6Stream:
                 # audio or cluster metadata. Partial frames stay per-channel.
                 for sock in readable:
                     channel = self.channels[sock]
-                    data = sock.recv(65536)
-                    if data:
-                        self.rx_bytes += len(data)
-                        self.ready.extend(self.parsers[channel].feed(data))
+                    try:
+                        data = sock.recv(65536)
+                        if data:
+                            self.rx_bytes += len(data)
+                            self.ready.extend(self.parsers[channel].feed(data))
+                            continue
+                    except (OSError, ProtocolError):
+                        if channel != UPDATE:
+                            raise
+                    if channel == UPDATE:
+                        self._retire_update(sock)
                     elif self.peer_eof is None:
                         # A final authorization verdict on CMD can arrive with an EOF on VIDEO.
                         # Drain this batch of complete packets before reporting the disconnect.
@@ -223,6 +243,13 @@ class TCP6Stream:
             if not self._abort(error, channel):
                 raise InterruptedError(self.failure_reason or "Wi-Fi connection closed") from error
             raise
+
+    def _retire_update(self, sock):
+        with self.close_lock:
+            self.sockets.pop(UPDATE, None)
+            self.channels.pop(sock, None)
+            self.parsers.pop(UPDATE, None)
+            sock.close()
 
     def _abort(self, error, channel):
         # Record the cause before shutdown wakes the other IO worker. Its

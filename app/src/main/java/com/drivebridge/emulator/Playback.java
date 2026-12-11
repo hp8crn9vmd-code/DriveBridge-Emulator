@@ -14,10 +14,11 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
-final class Playback implements AutoCloseable {
+final class Playback implements VideoPipeline.Decoder {
     private final Surface surface;
-    private final Map<Integer, AudioTrack> audioTracks = new HashMap<>();
+    private final Map<Integer, AudioLane> audioTracks = new HashMap<>();
     private static final int AAC_LANE = 6;
+    private record AudioLane(AudioTrack track, PcmQueue queue) {}
     private MediaCodec decoder;
     private MediaCodec aacDecoder;
     private int aacRate;
@@ -29,14 +30,15 @@ final class Playback implements AutoCloseable {
     private byte[] pps;
     private long presentation;
     private boolean muted;
-    private boolean closed;
+    private volatile boolean closed;
     private boolean awaitingKeyframe = true;
+    private boolean recoveryRequested;
 
     Playback(Surface surface) {
         this.surface = surface;
     }
 
-    synchronized void videoMode(int width, int height) {
+    @Override public void videoMode(int width, int height) {
         if (closed || this.width == width && this.height == height) return;
         this.width = width;
         this.height = height;
@@ -45,7 +47,7 @@ final class Playback implements AutoCloseable {
         pps = null;
     }
 
-    synchronized int video(byte[] data, long timestamp) throws IOException {
+    @Override public int video(byte[] data, long timestamp) throws IOException {
         if (closed || !surface.isValid()) return 0;
         boolean keyframe = false;
         boolean configChanged = false;
@@ -77,13 +79,15 @@ final class Playback implements AutoCloseable {
         int ready = drain();
         int index = decoder.dequeueInputBuffer(8000);
         if (index < 0) {
-            awaitingKeyframe = true;
+            discardReferences();
+            recoveryRequested = true;
             return ready;
         }
         ByteBuffer input = decoder.getInputBuffer(index);
         if (input == null || input.capacity() < data.length) {
             decoder.queueInputBuffer(index, 0, 0, presentation, 0);
-            awaitingKeyframe = true;
+            discardReferences();
+            recoveryRequested = true;
             return ready;
         }
         input.clear();
@@ -95,9 +99,8 @@ final class Playback implements AutoCloseable {
         return ready + drain();
     }
 
-    synchronized int drain() {
+    @Override public int drain() {
         if (closed) return 0;
-        drainAac();
         if (decoder == null) return 0;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
         int frames = 0;
@@ -105,8 +108,10 @@ final class Playback implements AutoCloseable {
             int index = decoder.dequeueOutputBuffer(info, 0);
             if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
             if (index < 0) break;
-            decoder.releaseOutputBuffer(index, true);
-            frames++;
+            boolean picture = (info.size > 0 || info.presentationTimeUs > 0)
+                    && (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0;
+            decoder.releaseOutputBuffer(index, picture);
+            if (picture) frames++;
         }
         return frames;
     }
@@ -229,26 +234,31 @@ final class Playback implements AutoCloseable {
                     .setBufferSizeInBytes(Math.max(minimum, rate * channels * (bits / 8) / 10)).build();
             track.setVolume(muted ? 0f : 1f);
             track.play();
-            audioTracks.put(stream, track);
+            int frameBytes = channels * (bits / 8);
+            audioTracks.put(stream, new AudioLane(track, new PcmQueue(rate * frameBytes / 6, frameBytes)));
         } catch (IllegalArgumentException | IllegalStateException ignored) {
             if (track != null) track.release();
         }
     }
 
     synchronized void audio(int stream, byte[] data) {
-        AudioTrack track = audioTracks.get(stream);
-        if (track != null && track.getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
-            track.write(data, 0, data.length, AudioTrack.WRITE_NON_BLOCKING);
+        AudioLane lane = audioTracks.get(stream);
+        if (lane != null && lane.track().getPlayState() == AudioTrack.PLAYSTATE_PLAYING) {
+            lane.queue().add(data);
+            lane.queue().drain((payload, offset, count) ->
+                    lane.track().write(payload, offset, count, AudioTrack.WRITE_NON_BLOCKING));
         }
     }
 
     synchronized void audioControl(int stream, String action) {
-        AudioTrack track = audioTracks.get(stream);
-        if (track == null) return;
+        AudioLane lane = audioTracks.get(stream);
+        if (lane == null) return;
+        AudioTrack track = lane.track();
         if (action.equals("stop")) {
             audioTracks.remove(stream);
             track.release();
         } else if (action.equals("pause")) {
+            lane.queue().clear();
             track.pause();
             track.flush();
         } else if (action.equals("resume")) {
@@ -258,7 +268,17 @@ final class Playback implements AutoCloseable {
 
     synchronized void setMuted(boolean muted) {
         this.muted = muted;
-        for (AudioTrack track : audioTracks.values()) track.setVolume(muted ? 0f : 1f);
+        for (AudioLane lane : audioTracks.values()) lane.track().setVolume(muted ? 0f : 1f);
+    }
+
+    @Override public void discardReferences() {
+        clearDecoder();
+    }
+
+    @Override public boolean takeRecoveryRequest() {
+        boolean request = recoveryRequested;
+        recoveryRequested = false;
+        return request;
     }
 
     private void clearDecoder() {
@@ -274,7 +294,7 @@ final class Playback implements AutoCloseable {
         closed = true;
         clearDecoder();
         closeAac();
-        for (AudioTrack track : audioTracks.values()) track.release();
+        for (AudioLane lane : audioTracks.values()) lane.track().release();
         audioTracks.clear();
     }
 }

@@ -86,6 +86,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private static final String[] TOUCH_PROFILES = {"LEGACY_DUAL", "LEGACY_SINGLE", "ACTION3_MULTI"};
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService sessions = Executors.newSingleThreadExecutor();
+    private final ExecutorService media = Executors.newSingleThreadExecutor();
     private final ExecutorService discovery = Executors.newSingleThreadExecutor();
     private final ExecutorService stopping = Executors.newSingleThreadExecutor();
     private final List<String> history = new ArrayList<>();
@@ -105,7 +106,6 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private boolean permissionPending;
     private TextureView projection;
     private Surface surface;
-    private volatile Playback playback;
     private MediaPlayer demo;
     private FrameLayout screen;
     private LinearLayout content;
@@ -120,6 +120,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private ImageView cover;
     private Button disconnect;
     private boolean connected;
+    private boolean negotiated;
     private String liveProtocol = "carlife";
     private String localAddress;
     private Button resetButton, homeButton, backButton;
@@ -413,7 +414,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                 finishSession(token, reason);
             }
         }, surface, width, height);
-        iccoa.start(frameRate, getResources().getDisplayMetrics().densityDpi);
+        media.execute(() -> main.post(() -> {
+            if (active(token)) iccoa.start(frameRate, getResources().getDisplayMetrics().densityDpi);
+        }));
     }
 
     private void selectLocalAddress(String protocol) {
@@ -647,8 +650,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         if (protocol.equals("hicar")) touchMode = 1;
         disconnect.setEnabled(true);
         detail.setText("");
-        playback = new Playback(surface);
+        Playback playback = new Playback(surface);
         playback.setMuted(preferences.getBoolean("muted", false));
+        activeSink = new SessionSink(token, playback);
         history.clear();
         addHistory(protocolName(protocol) + " · " + transport);
         setStatus(getString(R.string.connecting));
@@ -657,9 +661,8 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private void runReceiver(int token, Launch settings, String method, Object argument) {
         if (!active(token)) return;
-        Playback player = playback;
-        if (player == null) return;
-        SessionSink sink = new SessionSink(token, player);
+        SessionSink sink = activeSink;
+        if (sink == null || sink.token != token) return;
         PyObject engine = settings.protocol().equals("carlife")
                 ? python("android_receiver").callAttr("Receiver", sink, settings.width(), settings.height(),
                         settings.fps(), settings.honda(), settings.touch(), settings.version(), settings.channel(),
@@ -670,12 +673,10 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                         new File(getFilesDir(), "hicar-pairing").getAbsolutePath());
         if (!active(token)) return;
         receiver = engine;
-        activeSink = sink;
         try {
             if (active(token)) engine.callAttr(method, argument);
         } finally {
             if (receiver == engine) receiver = null;
-            if (activeSink == sink) activeSink = null;
             sink.mic.close();
         }
     }
@@ -693,7 +694,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     private void control(String method, Object... args) {
         PyObject engine = receiver;
-        if (!connected || engine == null) return;
+        if (engine == null || (!connected && !("reset".equals(method) && negotiated))) return;
         try {
             engine.callAttr(method, args);
         } catch (RuntimeException error) {
@@ -816,7 +817,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
                     .putString("auth_channel", channel.getText().toString().trim())
                     .putString("auth_cuid", cuid.getText().toString().trim()).putBoolean("encrypt", encrypted.isChecked())
                     .putInt("touch", touch.getSelectedItemPosition()).putBoolean("muted", muted.isChecked()).apply();
-            if (playback != null) playback.setMuted(muted.isChecked());
+            SessionSink sink = activeSink;
+            boolean mute = muted.isChecked();
+            if (sink != null) media.execute(() -> sink.player.setMuted(mute));
             fitProjection();
             dialog.dismiss();
         }));
@@ -964,6 +967,12 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         width = 640;
         height = 360;
         fitProjection();
+        media.execute(() -> main.post(() -> {
+            if (active(token)) playDemo(token);
+        }));
+    }
+
+    private void playDemo(int token) {
         demo = new MediaPlayer();
         try (AssetFileDescriptor asset = getAssets().openFd("demo.mp4")) {
             demo.setDataSource(asset);
@@ -971,10 +980,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             demo.setLooping(true);
             demo.setOnPreparedListener(player -> {
                 if (!active(token)) return;
-                setStatus(getString(R.string.demo_running));
                 getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                detail.setText(R.string.demo_playing);
                 player.start();
+            });
+            demo.setOnInfoListener((player, what, extra) -> {
+                if (active(token) && what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    setStatus(getString(R.string.demo_running));
+                    detail.setText(R.string.demo_playing);
+                }
+                return false;
             });
             demo.setOnErrorListener((player, what, extra) -> {
                 finishSession(token, "H.264 demo: " + what + " / " + extra);
@@ -996,11 +1010,15 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
         if (pairing != null) pairing.setText("");
         connected = false;
+        negotiated = false;
         microphoneAllowed = false;
         activeUsb = null;
         SessionSink oldSink = activeSink;
         activeSink = null;
-        if (oldSink != null) stopping.execute(oldSink.mic::close);
+        if (oldSink != null) {
+            oldSink.video.close();
+            stopping.execute(oldSink.mic::close);
+        }
         if (voiceButton != null) voiceButton.setText(R.string.voice);
         localAddress = null;
         if (resetButton != null) refreshControls();
@@ -1014,17 +1032,7 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
         PyObject oldReceiver = receiver;
         receiver = null;
-        Playback oldPlayback = playback;
-        playback = null;
-        if (oldReceiver != null || oldPlayback != null) {
-            stopping.execute(() -> {
-                try {
-                    if (oldReceiver != null) oldReceiver.callAttr("stop");
-                } finally {
-                    if (oldPlayback != null) oldPlayback.close();
-                }
-            });
-        }
+        if (oldReceiver != null) stopping.execute(() -> oldReceiver.callAttr("stop"));
         if (route != null) showCluster("", 0, "", "", null, null);
         if (report) {
             setStatus(getString(R.string.disconnected));
@@ -1044,9 +1052,9 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     private void refreshControls() {
         homeButton.setEnabled(connected && !liveProtocol.equals("carbit") && !liveProtocol.equals("iccoa"));
         backButton.setEnabled(homeButton.isEnabled());
-        resetButton.setEnabled(connected && liveProtocol.equals("carlife"));
-        voiceButton.setEnabled(resetButton.isEnabled());
-        keyboardButton.setEnabled(resetButton.isEnabled() && activeUsb != null);
+        resetButton.setEnabled((connected || negotiated) && liveProtocol.equals("carlife"));
+        voiceButton.setEnabled(connected && liveProtocol.equals("carlife"));
+        keyboardButton.setEnabled(voiceButton.isEnabled() && activeUsb != null);
     }
 
     private void setStatus(String value) {
@@ -1059,8 +1067,16 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         history.add(entry);
     }
 
+    private String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (PackageManager.NameNotFoundException missing) {
+            return "";
+        }
+    }
+
     private void showDiagnostics() {
-        String report = getString(R.string.app_name) + " 0.2.0\n" + String.join("\n", history)
+        String report = getString(R.string.app_name) + " " + appVersion() + "\n" + String.join("\n", history)
                 + (detail.length() == 0 ? "" : "\n" + detail.getText());
         ScrollView scroll = new ScrollView(this);
         TextView reportText = text(report, 14, Color.WHITE);
@@ -1110,9 +1126,13 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
 
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
         disconnect(busy);
-        if (surface != null) surface.release();
+        Surface retired = surface;
         surface = null;
-        return true;
+        media.execute(() -> {
+            if (retired != null) retired.release();
+            texture.release();
+        });
+        return false;
     }
 
     @Override protected void onStop() {
@@ -1123,6 +1143,11 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
     @Override protected void onDestroy() {
         disconnect(false);
         alive = false;
+        projection.setSurfaceTextureListener(null);
+        Surface retired = surface;
+        surface = null;
+        if (retired != null) media.execute(retired::release);
+        media.shutdown();
         sessions.shutdown();
         discovery.shutdown();
         stopping.shutdown();
@@ -1134,11 +1159,35 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         private final int token;
         private final Playback player;
         private final MicCapture mic = new MicCapture();
-        private long decoded;
+        private final VideoPipeline video;
+        private long waitForPictureUntil;
+        private long nextRecovery;
 
         SessionSink(int token, Playback player) {
             this.token = token;
             this.player = player;
+            video = new VideoPipeline(media, player, new VideoPipeline.Listener() {
+                @Override public void firstFrame() {
+                    post(() -> {
+                        connected = true;
+                        refreshControls();
+                        setStatus(getString(R.string.streaming, protocolName(liveProtocol), width, height, frameRate));
+                    });
+                }
+
+                @Override public void recovery() {
+                    post(() -> {
+                        long now = android.os.SystemClock.elapsedRealtime();
+                        if (now < nextRecovery || !liveProtocol.equals("carlife")) return;
+                        nextRecovery = now + 2000;
+                        control("reset");
+                    });
+                }
+
+                @Override public void failed(Exception error) {
+                    post(() -> finishSession(token, getString(R.string.video_failure, errorText(error))));
+                }
+            });
         }
 
         private void post(Runnable ui) {
@@ -1148,10 +1197,16 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         public void stage(String stage) {
             post(() -> {
                 if (stage.equals("streaming")) {
-                    connected = true;
-                    refreshControls();
-                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                    setStatus(getString(R.string.streaming, protocolName(liveProtocol), width, height, frameRate));
+                    if (!negotiated) {
+                        negotiated = true;
+                        waitForPictureUntil = android.os.SystemClock.elapsedRealtime() + 12000;
+                        refreshControls();
+                        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                        if (!connected) {
+                            setStatus(getString(R.string.wait_video));
+                            pollFirstPicture();
+                        }
+                    }
                 } else if (stage.equals("wait_phone")) {
                     setStatus(getString(liveProtocol.equals("hicar") ? R.string.wait_hicar : R.string.wait_alternate,
                             localAddress));
@@ -1161,25 +1216,37 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
             });
         }
 
+        private void pollFirstPicture() {
+            if (!active(token) || connected || !negotiated) return;
+            if (android.os.SystemClock.elapsedRealtime() >= waitForPictureUntil) {
+                setStatus(getString(R.string.no_video_yet));
+                return;
+            }
+            video.drain();
+            main.postDelayed(this::pollFirstPicture, 120);
+        }
+
         public void videoMode(int w, int h, int fps) {
-            player.videoMode(w, h);
+            if (!active(token)) return;
             post(() -> {
                 width = w;
                 height = h;
                 frameRate = fps;
                 fitProjection();
+                if (connected) setStatus(getString(R.string.streaming, protocolName(liveProtocol), width, height, frameRate));
             });
+            video.mode(w, h);
         }
 
-        public void video(byte[] payload, long timestamp) throws IOException {
-            if (active(token)) decoded += player.video(payload, timestamp);
+        public void video(byte[] payload, long timestamp) {
+            if (active(token)) video.offer(payload, timestamp);
         }
 
-        public void stats(long video, long bytes, long audio) {
+        public void stats(long videoPackets, long bytes, long audio) {
             if (!active(token)) return;
-            decoded += player.drain();
-            long frames = decoded;
-            post(() -> detail.setText(getString(R.string.video_packets, video, audio) + "  ·  " + frames + " AVC"));
+            VideoPipeline.Stats counters = video.stats();
+            post(() -> detail.setText(getString(R.string.stream_counters, videoPackets, counters.decoded(),
+                    counters.dropped(), audio)));
         }
 
         public void audioMode(int channel, int rate, int channels, int bits) {
@@ -1228,7 +1295,6 @@ public final class MainActivity extends Activity implements TextureView.SurfaceT
         }
 
         public void finished(String message) {
-            player.close();
             post(() -> finishSession(token, message));
         }
     }
